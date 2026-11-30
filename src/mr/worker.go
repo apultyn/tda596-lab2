@@ -9,6 +9,7 @@ import (
 	"net/rpc"
 	"os"
 	"sort"
+	"time"
 )
 
 // Map functions return a slice of KeyValue.
@@ -28,25 +29,30 @@ func ihash(key string) int {
 // main/mrworker.go calls this function.
 func Worker(mapf func(string, string) []KeyValue,
 	reducef func(string, []string) string) {
-
-	args := RequestTaskArgs{}
-	reply := RequestTaskReply{}
-
-	ok := call("Coordinator.GetTask", &args, &reply)
-	if !ok {
-		log.Fatalf("Requesting task failed!")
-	}
-
 	var err error
-	switch reply.TaskType {
-	case MapTask:
-		err = HandleMapTask(reply.Filename, reply.TaskID, reply.NReduce, mapf)
-	case ReduceTask:
-		err = HandleReduceTask(reply.TaskID, reply.NMap, reducef)
-	}
+	for {
+		args := RequestTaskArgs{}
+		reply := RequestTaskReply{}
 
-	if err != nil {
-		log.Fatal(err)
+		ok := call("Coordinator.GetTask", &args, &reply)
+		if !ok {
+			log.Fatalf("Requesting task failed!")
+		}
+
+		switch reply.TaskType {
+		case MapTask:
+			err = HandleMapTask(reply.Filename, reply.TaskID, reply.NReduce, mapf)
+		case ReduceTask:
+			err = HandleReduceTask(reply.TaskID, reply.NMap, reducef)
+		case WaitTask:
+			time.Sleep(10 * time.Second)
+		case ExitTask:
+			return
+		}
+
+		if err != nil {
+			log.Fatal(err)
+		}
 	}
 }
 
