@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/rpc"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 )
@@ -29,6 +30,12 @@ func ihash(key string) int {
 // main/mrworker.go calls this function.
 func Worker(mapf func(string, string) []KeyValue,
 	reducef func(string, []string) string) {
+	if address := os.Getenv("MR_COORD_ADDR"); address != "" {
+		if err := runDistributedWorker(address, mapf, reducef); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	var err error
 	for {
 		args := RequestTaskArgs{}
@@ -66,112 +73,114 @@ func HandleMapTask(inputFileName string, taskID, nReduce int, mapf func(string, 
 		return fmt.Errorf("read input %q: %w", inputFileName, err)
 	}
 
-	contentText := string(content)
-	intermediate := mapf(inputFileName, contentText)
+	return writeMapOutput(mapf(inputFileName, string(content)), nReduce, func(partition int) string {
+		return fmt.Sprintf("mr-%d-%d", taskID, partition)
+	}, func(int) {})
+}
 
+func writeMapOutput(pairs []KeyValue, nReduce int, filename func(int) string, progress func(int)) error {
 	buckets := make([][]KeyValue, nReduce)
-	for _, kv := range intermediate {
+	for _, kv := range pairs {
 		partition := ihash(kv.Key) % nReduce
 		buckets[partition] = append(buckets[partition], kv)
 	}
 
 	for partition, bucket := range buckets {
-		tmpFile, err := os.CreateTemp(".", "mr-map-*.tmp")
-		if err != nil {
-			return fmt.Errorf("create temporary map output: %w", err)
-		}
-		defer os.Remove(tmpFile.Name())
-		defer tmpFile.Close()
-
-		enc := json.NewEncoder(tmpFile)
-		for _, kv := range bucket {
-			if err := enc.Encode(&kv); err != nil {
-				return fmt.Errorf("encode map partition %d: %w", partition, err)
+		err := writeTaskFile(filename(partition), func(w io.Writer) error {
+			encoder := json.NewEncoder(w)
+			for _, kv := range bucket {
+				if err := encoder.Encode(kv); err != nil {
+					return err
+				}
 			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-
-		if err := tmpFile.Close(); err != nil {
-			return fmt.Errorf("close map partition %d: %w", partition, err)
-		}
-
-		outputFileName := fmt.Sprintf("mr-%d-%d", taskID, partition)
-		if err := os.Rename(tmpFile.Name(), outputFileName); err != nil {
-			return fmt.Errorf("publish map output %q: %w", outputFileName, err)
-		}
+		progress(partition + 1)
 	}
 	return nil
 }
 
 func HandleReduceTask(taskID, nMap int, reducef func(string, []string) string) error {
-	var intermediate []KeyValue
-
-	for i := 0; i < nMap; i++ {
-		inputFileName := fmt.Sprintf("mr-%d-%d", i, taskID)
-		inputFile, err := os.Open(inputFileName)
+	var pairs []KeyValue
+	for mapID := 0; mapID < nMap; mapID++ {
+		var err error
+		pairs, err = readPartition(pairs, fmt.Sprintf("mr-%d-%d", mapID, taskID))
 		if err != nil {
-			return fmt.Errorf("read input file %s:  %w", inputFileName, err)
-		}
-		defer inputFile.Close()
-
-		dec := json.NewDecoder(inputFile)
-		j := 0
-		for {
-			var kv KeyValue
-			err := dec.Decode(&kv)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return fmt.Errorf("decoding data in file %s, line %d: %w", inputFileName, j, err)
-			}
-			intermediate = append(intermediate, kv)
-			j++
-		}
-		inputFile.Close()
-	}
-
-	sort.Slice(intermediate, func(i, j int) bool {
-		return intermediate[i].Key < intermediate[j].Key
-	})
-
-	tmpFile, err := os.CreateTemp(".", "mr-reduce-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temporary reduce output: %w", err)
-	}
-	defer os.Remove(tmpFile.Name())
-	defer tmpFile.Close()
-
-	j := 0
-	for j < len(intermediate) {
-		k := j + 1
-		for k < len(intermediate) && intermediate[k].Key == intermediate[j].Key {
-			k++
-		}
-
-		values := []string{}
-		for l := j; l < k; l++ {
-			values = append(values, intermediate[l].Value)
-		}
-
-		output := reducef(intermediate[j].Key, values)
-
-		if _, err := fmt.Fprintf(tmpFile, "%v %v\n", intermediate[j].Key, output); err != nil {
 			return err
 		}
+	}
+	return writeReduceOutput(fmt.Sprintf("mr-out-%d", taskID), pairs, reducef, func(float64) error { return nil })
+}
 
-		j = k
+func readPartition(pairs []KeyValue, filename string) ([]KeyValue, error) {
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	decoder := json.NewDecoder(file)
+	for {
+		var kv KeyValue
+		err := decoder.Decode(&kv)
+		if err == io.EOF {
+			return pairs, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode partition %q: %w", filename, err)
+		}
+		pairs = append(pairs, kv)
+	}
+}
+
+func writeReduceOutput(filename string, pairs []KeyValue, reducef func(string, []string) string, progress func(float64) error) error {
+	sort.Slice(pairs, func(i, j int) bool {
+		return pairs[i].Key < pairs[j].Key
+	})
+	if err := progress(0); err != nil {
+		return err
 	}
 
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("close reduce file: %w", err)
-	}
+	return writeTaskFile(filename, func(w io.Writer) error {
+		for start := 0; start < len(pairs); {
+			key := pairs[start].Key
+			end := start + 1
+			for end < len(pairs) && pairs[end].Key == key {
+				end++
+			}
+			values := make([]string, end-start)
+			for i := start; i < end; i++ {
+				values[i-start] = pairs[i].Value
+			}
+			if _, err := fmt.Fprintf(w, "%v %v\n", key, reducef(key, values)); err != nil {
+				return err
+			}
+			start = end
+			if err := progress(float64(start) / float64(len(pairs))); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
 
-	outputFileName := fmt.Sprintf("mr-out-%d", taskID)
-	if err := os.Rename(tmpFile.Name(), outputFileName); err != nil {
-		return fmt.Errorf("publish reduce output %q: %w", outputFileName, err)
+func writeTaskFile(filename string, write func(io.Writer) error) error {
+	file, err := os.CreateTemp(filepath.Dir(filename), "mr-task-*.tmp")
+	if err != nil {
+		return err
 	}
-
-	return nil
+	defer os.Remove(file.Name())
+	defer file.Close()
+	if err := write(file); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), filename)
 }
 
 // example function to show how to make an RPC call to the coordinator.
