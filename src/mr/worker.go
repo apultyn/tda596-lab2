@@ -36,7 +36,7 @@ func Worker(mapf func(string, string) []KeyValue,
 
 		ok := call("Coordinator.GetTask", &args, &reply)
 		if !ok {
-			log.Fatalf("Requesting task failed!")
+			return
 		}
 
 		switch reply.TaskType {
@@ -45,7 +45,7 @@ func Worker(mapf func(string, string) []KeyValue,
 		case ReduceTask:
 			err = HandleReduceTask(reply.TaskID, reply.NMap, reducef)
 		case WaitTask:
-			time.Sleep(10 * time.Second)
+			time.Sleep(250 * time.Millisecond)
 		case ExitTask:
 			return
 		}
@@ -209,7 +209,7 @@ func call(rpcname string, args interface{}, reply interface{}) bool {
 	sockname := coordinatorSock()
 	c, err := rpc.DialHTTP("unix", sockname)
 	if err != nil {
-		log.Fatal("dialing:", err)
+		return false
 	}
 	defer c.Close()
 
@@ -218,6 +218,5 @@ func call(rpcname string, args interface{}, reply interface{}) bool {
 		return true
 	}
 
-	fmt.Println(err)
 	return false
 }

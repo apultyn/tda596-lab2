@@ -62,6 +62,9 @@ func (c *Coordinator) server() {
 // main/mrcoordinator.go calls Done() periodically to find out
 // if the entire job has finished.
 func (c *Coordinator) Done() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	ret := false
 
 	// check if all map tasks are done
@@ -83,15 +86,20 @@ func (c *Coordinator) Done() bool {
 					for p := 0; p < c.nReduce; p++ {
 						var fileName = fmt.Sprintf("mr-%d-%d", id, p)
 
-						if _, err := os.Stat(fileName); errors.Is(err, os.ErrNotExist) {
-							// file does not exist
-							phase, b = false, false
-							// compare current time to timeout and allows another worker
+						_, err := os.Stat(fileName)
+						if err == nil {
+							continue
+						}
+
+						phase, b = false, false
+						if errors.Is(err, os.ErrNotExist) {
 							if t.After(c.mTasks[id].timeout) {
 								c.mTasks[id].status = Waiting
 							}
-							break
+						} else {
+							log.Printf("checking map output %q: %v", fileName, err)
 						}
+						break
 					}
 					if b {
 						c.mTasks[id].status = Done
@@ -119,16 +127,19 @@ func (c *Coordinator) Done() bool {
 					// check for output file
 					var fileName = fmt.Sprintf("mr-out-%d", id)
 
-					if _, err := os.Stat(fileName); errors.Is(err, os.ErrNotExist) {
-						// file does not exist
-						done = false
-						// compare current time to timeout and allows another worker
+					_, err := os.Stat(fileName)
+					if err == nil {
+						c.rTasks[id].status = Done
+						continue
+					}
+
+					done = false
+					if errors.Is(err, os.ErrNotExist) {
 						if t.After(c.rTasks[id].timeout) {
 							c.rTasks[id].status = Waiting
 						}
 					} else {
-						// file exists
-						c.rTasks[id].status = Done
+						log.Printf("checking reduce output %q: %v", fileName, err)
 					}
 				}
 			}
@@ -159,11 +170,9 @@ func MakeCoordinator(files []string, nReduce int) *Coordinator {
 }
 
 func (c *Coordinator) GetTask(args *RequestTaskArgs, rep *RequestTaskReply) error {
-	// lock until task is given
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// check for maptask until reduce phase
-	for !c.reducePhase { //map phase
+	if !c.reducePhase { // map phase
 		for id := range c.mTasks {
 			if c.mTasks[id].status == Waiting {
 				// Change task status
@@ -178,32 +187,27 @@ func (c *Coordinator) GetTask(args *RequestTaskArgs, rep *RequestTaskReply) erro
 			}
 		}
 
-		// no task assigned, wait
-		time.Sleep(time.Millisecond * 10)
+		rep.TaskType = WaitTask
+		return nil
 	}
 
-	for true {
-		var exit = true
-		for id := range c.rTasks {
-			// check if all tasks are done
-			exit = exit && c.rTasks[id].status == Done
-			if c.rTasks[id].status == Waiting {
-				// change task status
-				c.rTasks[id].status = Working
-				c.rTasks[id].timeout = time.Now().Add(10 * time.Second)
-				// create reply
-				rep.TaskID = id
-				rep.TaskType = ReduceTask
-				rep.NMap = len(c.inputFiles)
-				return nil
-			}
+	finished := true
+	for id := range c.rTasks {
+		finished = finished && c.rTasks[id].status == Done
+		if c.rTasks[id].status == Waiting {
+			c.rTasks[id].status = Working
+			c.rTasks[id].timeout = time.Now().Add(10 * time.Second)
+			rep.TaskID = id
+			rep.TaskType = ReduceTask
+			rep.NMap = len(c.inputFiles)
+			return nil
 		}
-
-		if exit {
-			return errors.New("No new tasks")
-		}
-		time.Sleep(time.Millisecond * 10)
 	}
 
-	return errors.New("No new tasks")
+	if finished {
+		rep.TaskType = ExitTask
+	} else {
+		rep.TaskType = WaitTask
+	}
+	return nil
 }
