@@ -1,213 +1,286 @@
 package mr
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"net/rpc"
 	"os"
+	"reflect"
 	"sync"
+	"syscall"
 	"time"
 )
 
+const checkpointFile = "mr-checkpoint.json"
+const taskTimeout = 10 * time.Second
+
 type Coordinator struct {
-	// Your definitions here.
-	inputFiles  []string
-	mTasks      []Task
-	mu          sync.Mutex
-	nReduce     int
-	reducePhase bool // false map phase, true reducePhase
-	rTasks      []Task
+	mu         sync.Mutex
+	state      jobState
+	socketLock *os.File
 }
 
-type TaskStatus int
-
-const (
-	Waiting TaskStatus = iota
-	Working
-	Done
-)
-
-type Task struct {
-	status  TaskStatus
-	timeout time.Time
+type taskState struct {
+	Attempt  uint64
+	Deadline time.Time
+	Done     bool
 }
 
-// Your code here -- RPC handlers for the worker to call.
+type jobState struct {
+	ID          string
+	InputFiles  []string
+	MapTasks    []taskState
+	ReduceTasks []taskState
+}
 
-// an example RPC handler.
-//
-// the RPC argument and reply types are defined in rpc.go.
+func (s jobState) done() bool {
+	return tasksDone(s.MapTasks) && tasksDone(s.ReduceTasks)
+}
+
+func tasksDone(tasks []taskState) bool {
+	for _, task := range tasks {
+		if !task.Done {
+			return false
+		}
+	}
+	return true
+}
+
+func readCheckpoint() (jobState, error) {
+	var state jobState
+	data, err := os.ReadFile(checkpointFile)
+	if err != nil {
+		return state, err
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return state, err
+	}
+	if state.ID == "" || len(state.InputFiles) != len(state.MapTasks) {
+		return state, fmt.Errorf("invalid job state")
+	}
+	return state, nil
+}
+
+func (c *Coordinator) saveCheckpoint() error {
+	file, err := os.CreateTemp(".", "mr-checkpoint-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+
+	if err := json.NewEncoder(file).Encode(c.state); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), checkpointFile)
+}
+
+func (s jobState) outputsPresent() bool {
+	for id := range s.ReduceTasks {
+		if _, err := os.Stat(reduceOutput(id)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func loadJob(files []string, nReduce int) (jobState, error) {
+	state, err := readCheckpoint()
+	switch {
+	case err == nil:
+		sameJob := reflect.DeepEqual(state.InputFiles, files) && len(state.ReduceTasks) == nReduce
+		if !state.done() {
+			if !sameJob {
+				return jobState{}, fmt.Errorf("unfinished checkpoint belongs to a job with different inputs or reducer count")
+			}
+			return state, nil
+		}
+		if sameJob && state.outputsPresent() {
+			return state, nil
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return jobState{}, err
+	}
+
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return jobState{}, err
+	}
+	return jobState{
+		ID:          hex.EncodeToString(id[:]),
+		InputFiles:  files,
+		MapTasks:    make([]taskState, len(files)),
+		ReduceTasks: make([]taskState, nReduce),
+	}, nil
+}
+
+// Example is an example RPC handler.
 func (c *Coordinator) Example(args *ExampleArgs, reply *ExampleReply) error {
 	reply.Y = args.X + 1
 	return nil
 }
 
-// start a thread that listens for RPCs from worker.go
-func (c *Coordinator) server() {
-	rpc.Register(c)
-	rpc.HandleHTTP()
-	//l, e := net.Listen("tcp", ":1234")
-	sockname := coordinatorSock()
-	os.Remove(sockname)
-	l, e := net.Listen("unix", sockname)
-	if e != nil {
-		log.Fatal("listen error:", e)
-	}
-	go http.Serve(l, nil)
-}
-
-// main/mrcoordinator.go calls Done() periodically to find out
-// if the entire job has finished.
+// Done is called periodically by main/mrcoordinator.go.
 func (c *Coordinator) Done() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	ret := false
-
-	// check if all map tasks are done
-	if !c.reducePhase { // In map phase
-
-		var phase = true
-		var t = time.Now()
-		for id := range c.mTasks {
-
-			switch c.mTasks[id].status {
-
-			case Waiting:
-				phase = false
-			case Done:
-			case Working:
-				{
-
-					var b = true
-					for p := 0; p < c.nReduce; p++ {
-						var fileName = fmt.Sprintf("mr-%d-%d", id, p)
-
-						_, err := os.Stat(fileName)
-						if err == nil {
-							continue
-						}
-
-						phase, b = false, false
-						if errors.Is(err, os.ErrNotExist) {
-							if t.After(c.mTasks[id].timeout) {
-								c.mTasks[id].status = Waiting
-							}
-						} else {
-							log.Printf("checking map output %q: %v", fileName, err)
-						}
-						break
-					}
-					if b {
-						c.mTasks[id].status = Done
-					}
-
-				}
-
-			}
-
-		}
-		c.reducePhase = phase
-
-	} else { // In reduce phase
-		var done = true
-		var t = time.Now()
-		for id := range c.rTasks {
-
-			switch c.rTasks[id].status {
-
-			case Waiting:
-				done = false
-			case Done:
-			case Working:
-				{
-					// check for output file
-					var fileName = fmt.Sprintf("mr-out-%d", id)
-
-					_, err := os.Stat(fileName)
-					if err == nil {
-						c.rTasks[id].status = Done
-						continue
-					}
-
-					done = false
-					if errors.Is(err, os.ErrNotExist) {
-						if t.After(c.rTasks[id].timeout) {
-							c.rTasks[id].status = Waiting
-						}
-					} else {
-						log.Printf("checking reduce output %q: %v", fileName, err)
-					}
-				}
-			}
-
-		}
-		ret = done
+	if err := c.recordCompletedTasks(); err != nil {
+		log.Printf("recording task completion: %v", err)
+		return false
 	}
-
-	return ret
+	return c.state.done()
 }
 
-// create a Coordinator.
-// main/mrcoordinator.go calls this function.
-// nReduce is the number of reduce tasks to use.
+func (c *Coordinator) currentPhase() (TaskType, []taskState) {
+	if !tasksDone(c.state.MapTasks) {
+		return MapTask, c.state.MapTasks
+	}
+	return ReduceTask, c.state.ReduceTasks
+}
+
+// recordCompletedTasks checks worker results before looking for expired assignments.
+// Attempt-specific paths keep results from superseded assignments out of the job.
+func (c *Coordinator) recordCompletedTasks() error {
+	taskType, tasks := c.currentPhase()
+	for id, task := range tasks {
+		if task.Attempt == 0 || task.Done {
+			continue
+		}
+
+		result := attemptPath(c.state.ID, taskType, id, task.Attempt)
+		if taskType == MapTask {
+			result += ".done"
+		}
+		if _, err := os.Stat(result); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+
+		if taskType == ReduceTask {
+			if err := publishReduceOutput(result, reduceOutput(id)); err != nil {
+				return err
+			}
+		}
+
+		tasks[id].Done = true
+		if err := c.saveCheckpoint(); err != nil {
+			tasks[id] = task
+			return err
+		}
+		if taskType == ReduceTask {
+			os.Remove(result)
+		}
+	}
+	return nil
+}
+
+// Keep the staged result until completion is checkpointed. It can then be
+// published again if the coordinator crashes between the rename and checkpoint.
+func publishReduceOutput(staged, output string) error {
+	pending := staged + ".publish"
+	if err := os.Link(staged, pending); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	defer os.Remove(pending)
+	return os.Rename(pending, output)
+}
+
 func MakeCoordinator(files []string, nReduce int) *Coordinator {
-
-	c := Coordinator{
-		inputFiles: files,
-		// TaskStatus defaults to Waiting
-		mTasks:      make([]Task, len(files)),
-		nReduce:     nReduce,
-		reducePhase: false,
-		rTasks:      make([]Task, nReduce),
+	socket := coordinatorSock()
+	lock, err := os.OpenFile(socket+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		log.Fatalf("open coordinator lock: %v", err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		log.Fatalf("lock coordinator socket %q: %v", socket, err)
 	}
 
-	c.server()
-	return &c
+	state, err := loadJob(files, nReduce)
+	if err != nil {
+		log.Fatalf("load coordinator checkpoint: %v", err)
+	}
+	c := &Coordinator{state: state, socketLock: lock}
+	if err := c.saveCheckpoint(); err != nil {
+		log.Fatalf("save coordinator checkpoint: %v", err)
+	}
+
+	// A killed coordinator can leave its socket pathname behind.
+	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Fatalf("remove old coordinator socket: %v", err)
+	}
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		log.Fatalf("listen on coordinator socket: %v", err)
+	}
+	server := rpc.NewServer()
+	if err := server.Register(c); err != nil {
+		log.Fatalf("register coordinator: %v", err)
+	}
+	go server.Accept(listener)
+	return c
 }
 
-func (c *Coordinator) GetTask(args *RequestTaskArgs, rep *RequestTaskReply) error {
+func (c *Coordinator) GetTask(args *RequestTaskArgs, reply *RequestTaskReply) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.reducePhase { // map phase
-		for id := range c.mTasks {
-			if c.mTasks[id].status == Waiting {
-				// Change task status
-				c.mTasks[id].status = Working
-				c.mTasks[id].timeout = time.Now().Add(10 * time.Second)
-				// create reply
-				rep.TaskID = id
-				rep.Filename = c.inputFiles[id]
-				rep.TaskType = MapTask
-				rep.NReduce = c.nReduce
-				return nil
-			}
-		}
 
-		rep.TaskType = WaitTask
+	reply.JobID = c.state.ID
+	if args.JobID != "" && args.JobID != c.state.ID {
+		reply.TaskType = ExitTask
+		return nil
+	}
+	if err := c.recordCompletedTasks(); err != nil {
+		return fmt.Errorf("record task completion: %w", err)
+	}
+	if c.state.done() {
+		reply.TaskType = ExitTask
 		return nil
 	}
 
-	finished := true
-	for id := range c.rTasks {
-		finished = finished && c.rTasks[id].status == Done
-		if c.rTasks[id].status == Waiting {
-			c.rTasks[id].status = Working
-			c.rTasks[id].timeout = time.Now().Add(10 * time.Second)
-			rep.TaskID = id
-			rep.TaskType = ReduceTask
-			rep.NMap = len(c.inputFiles)
-			return nil
+	taskType, tasks := c.currentPhase()
+	now := time.Now()
+	for id, task := range tasks {
+		if task.Done || now.Before(task.Deadline) {
+			continue
 		}
+
+		tasks[id] = taskState{Attempt: task.Attempt + 1, Deadline: now.Add(taskTimeout)}
+		// Record the assignment before the worker can begin using it.
+		if err := c.saveCheckpoint(); err != nil {
+			tasks[id] = task
+			return fmt.Errorf("checkpoint task assignment: %w", err)
+		}
+
+		reply.TaskType = taskType
+		reply.TaskID = id
+		reply.Attempt = tasks[id].Attempt
+		if taskType == MapTask {
+			reply.Filename = c.state.InputFiles[id]
+			reply.NReduce = len(c.state.ReduceTasks)
+		} else {
+			reply.NMap = len(c.state.MapTasks)
+			reply.MapAttempts = make([]uint64, reply.NMap)
+			for mapID, mapTask := range c.state.MapTasks {
+				reply.MapAttempts[mapID] = mapTask.Attempt
+			}
+		}
+		return nil
 	}
 
-	if finished {
-		rep.TaskType = ExitTask
-	} else {
-		rep.TaskType = WaitTask
-	}
+	reply.TaskType = WaitTask
 	return nil
 }
