@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"io"
 	"log"
+	"net"
 	"net/rpc"
 	"os"
 	"sort"
@@ -29,21 +30,48 @@ func ihash(key string) int {
 // main/mrworker.go calls this function.
 func Worker(mapf func(string, string) []KeyValue,
 	reducef func(string, []string) string) {
-	var err error
+	var jobID string
+	disconnected := false
 	for {
-		args := RequestTaskArgs{}
+		args := RequestTaskArgs{JobID: jobID}
 		reply := RequestTaskReply{}
 
-		ok := call("Coordinator.GetTask", &args, &reply)
-		if !ok {
-			return
+		if !call("Coordinator.GetTask", &args, &reply) {
+			// A finished checkpoint is also available after the coordinator exits.
+			state, err := readCheckpoint()
+			if err == nil && (jobID == "" || jobID == state.ID) && state.done() && state.outputsPresent() {
+				return
+			}
+			if !disconnected {
+				log.Print("coordinator unavailable, retrying")
+				disconnected = true
+			}
+			time.Sleep(250 * time.Millisecond)
+			continue
 		}
+		if disconnected {
+			log.Print("reconnected to coordinator")
+			disconnected = false
+		}
+		jobID = reply.JobID
 
+		var err error
 		switch reply.TaskType {
 		case MapTask:
-			err = HandleMapTask(reply.Filename, reply.TaskID, reply.NReduce, mapf)
+			base := attemptPath(jobID, MapTask, reply.TaskID, reply.Attempt)
+			err = writeMapTask(reply.Filename, reply.NReduce, mapf, func(partition int) string {
+				return mapOutput(base, partition)
+			})
+			if err == nil {
+				// Publish completion only after all partitions have been written.
+				err = os.WriteFile(base+".done", nil, 0600)
+			}
 		case ReduceTask:
-			err = HandleReduceTask(reply.TaskID, reply.NMap, reducef)
+			out := attemptPath(jobID, ReduceTask, reply.TaskID, reply.Attempt)
+			err = writeReduceTask(reply.NMap, reducef, func(mapID int) string {
+				base := attemptPath(jobID, MapTask, mapID, reply.MapAttempts[mapID])
+				return mapOutput(base, reply.TaskID)
+			}, out)
 		case WaitTask:
 			time.Sleep(250 * time.Millisecond)
 		case ExitTask:
@@ -57,6 +85,13 @@ func Worker(mapf func(string, string) []KeyValue,
 }
 
 func HandleMapTask(inputFileName string, taskID, nReduce int, mapf func(string, string) []KeyValue) error {
+	base := fmt.Sprintf("mr-%d", taskID)
+	return writeMapTask(inputFileName, nReduce, mapf, func(partition int) string {
+		return mapOutput(base, partition)
+	})
+}
+
+func writeMapTask(inputFileName string, nReduce int, mapf func(string, string) []KeyValue, outputName func(int) string) error {
 	if nReduce <= 0 {
 		return fmt.Errorf("number of reduce tasks must be positive: %d", nReduce)
 	}
@@ -94,7 +129,7 @@ func HandleMapTask(inputFileName string, taskID, nReduce int, mapf func(string, 
 			return fmt.Errorf("close map partition %d: %w", partition, err)
 		}
 
-		outputFileName := fmt.Sprintf("mr-%d-%d", taskID, partition)
+		outputFileName := outputName(partition)
 		if err := os.Rename(tmpFile.Name(), outputFileName); err != nil {
 			return fmt.Errorf("publish map output %q: %w", outputFileName, err)
 		}
@@ -103,10 +138,16 @@ func HandleMapTask(inputFileName string, taskID, nReduce int, mapf func(string, 
 }
 
 func HandleReduceTask(taskID, nMap int, reducef func(string, []string) string) error {
+	return writeReduceTask(nMap, reducef, func(mapID int) string {
+		return fmt.Sprintf("mr-%d-%d", mapID, taskID)
+	}, reduceOutput(taskID))
+}
+
+func writeReduceTask(nMap int, reducef func(string, []string) string, inputName func(int) string, outputFileName string) error {
 	var intermediate []KeyValue
 
 	for i := 0; i < nMap; i++ {
-		inputFileName := fmt.Sprintf("mr-%d-%d", i, taskID)
+		inputFileName := inputName(i)
 		inputFile, err := os.Open(inputFileName)
 		if err != nil {
 			return fmt.Errorf("read input file %s:  %w", inputFileName, err)
@@ -166,7 +207,6 @@ func HandleReduceTask(taskID, nMap int, reducef func(string, []string) string) e
 		return fmt.Errorf("close reduce file: %w", err)
 	}
 
-	outputFileName := fmt.Sprintf("mr-out-%d", taskID)
 	if err := os.Rename(tmpFile.Name(), outputFileName); err != nil {
 		return fmt.Errorf("publish reduce output %q: %w", outputFileName, err)
 	}
@@ -205,18 +245,16 @@ func CallExample() {
 // usually returns true.
 // returns false if something goes wrong.
 func call(rpcname string, args interface{}, reply interface{}) bool {
-	// c, err := rpc.DialHTTP("tcp", "127.0.0.1"+":1234")
-	sockname := coordinatorSock()
-	c, err := rpc.DialHTTP("unix", sockname)
+	const timeout = 2 * time.Second
+	conn, err := net.DialTimeout("unix", coordinatorSock(), timeout)
 	if err != nil {
 		return false
 	}
+	c := rpc.NewClient(conn)
 	defer c.Close()
 
-	err = c.Call(rpcname, args, reply)
-	if err == nil {
-		return true
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return false
 	}
-
-	return false
+	return c.Call(rpcname, args, reply) == nil
 }
